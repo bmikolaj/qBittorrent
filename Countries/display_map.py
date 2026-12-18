@@ -25,6 +25,22 @@ PRESENT_COLOR = color('red')
 ABSENT_COLOR = color('lightgrey')
 BORDER_COLOR = 'rgb(0, 0, 0)'
 
+# Codes the GeoIP database uses that are not in ISO 3166-1, so pycountry lacks
+# them, mapped to (user-assigned alpha-3 code, name, outline). Plotly's map has
+# no shape for these either (it draws Kosovo as part of Serbia), so each gets
+# its outline drawn on top. Outline: Natural Earth 1:110m admin-0 countries
+# (public domain), [lon, lat] rounded to 3 decimals.
+EXTRA_COUNTRIES = {
+    'XK': ('XKX', 'Kosovo', [
+        [20.59, 41.855], [20.523, 42.218], [20.284, 42.32], [20.071, 42.589],
+        [20.258, 42.813], [20.497, 42.885], [20.635, 43.217], [20.814, 43.272],
+        [20.957, 43.131], [21.143, 43.069], [21.274, 42.91], [21.439, 42.863],
+        [21.633, 42.677], [21.775, 42.683], [21.663, 42.439], [21.543, 42.32],
+        [21.577, 42.245], [21.353, 42.207], [20.762, 42.052], [20.717, 41.847],
+        [20.59, 41.855]]),
+}
+EXTRA_CODES = {alpha_3 for alpha_3, _, _ in EXTRA_COUNTRIES.values()}
+
 
 def load_countries(path=CSV_FILE):
     """Returns [(alpha_3, name, seen)] for every country, CSV ones marked seen."""
@@ -43,37 +59,44 @@ def load_countries(path=CSV_FILE):
             if not code:
                 continue
 
-            country = pycountry.countries.get(alpha_2=code)
-            if country is None:
-                unknown.append(code)
-                continue
+            if code in EXTRA_COUNTRIES:
+                alpha_3, name, _ = EXTRA_COUNTRIES[code]
+            else:
+                country = pycountry.countries.get(alpha_2=code)
+                if country is None:
+                    unknown.append(code)
+                    continue
+                alpha_3, name = country.alpha_3, country.name
 
-            # The CSV name is what qBittorrent displayed; prefer it in hovers.
-            found[country.alpha_3] = (row.get('name') or '').strip() or country.name
+            # The CSV name is what qBittorrent displayed; prefer it in hovers,
+            # unless qBittorrent had no name for the code either.
+            csv_name = (row.get('name') or '').strip()
+            found[alpha_3] = csv_name if csv_name not in ('', 'N/A') else name
 
     if unknown:
         print(f'Skipped unrecognized code(s): {", ".join(sorted(set(unknown)))}')
 
-    total = len(pycountry.countries)
+    # Every country is plotted, not just the ones seen, so that the unseen ones
+    # get a hover label and a 0 of their own.
+    every = ([(c.alpha_3, c.name) for c in pycountry.countries]
+             + [(alpha_3, name) for alpha_3, name, _ in EXTRA_COUNTRIES.values()])
+
+    total = len(every)
     print(f'{len(found)} of {total} countries seen '
           f'({100 * len(found) / total:.2f}%).')
 
-    # Every country is plotted, not just the ones seen, so that the unseen ones
-    # get a hover label and a 0 of their own.
-    countries = [(c.alpha_3, found.get(c.alpha_3, c.name), c.alpha_3 in found)
-                 for c in pycountry.countries]
+    countries = [(alpha_3, found.get(alpha_3, name), alpha_3 in found)
+                 for alpha_3, name in every]
     return sorted(countries)
 
 
-def create_map(countries, path=HTML_FILE):
-    """Writes the choropleth to an HTML file."""
+def choropleth(countries, **kwargs):
+    """Returns one choropleth trace for [(alpha_3, name, seen)]."""
     codes, names, seen = map(list, zip(*countries))
-    z = [int(s) for s in seen]
-
-    data = [dict(
+    return dict(
         type='choropleth',
         locations=codes,
-        z=z,
+        z=[int(s) for s in seen],
         text=names,
         hovertemplate='%{text}<br>%{z}<extra></extra>',
         # Repeating the color at the midpoint makes plotly draw two flat
@@ -89,12 +112,27 @@ def create_map(countries, path=HTML_FILE):
                 color=BORDER_COLOR,
                 width=1
             )),
-    )]
+        **kwargs,
+    )
+
+
+def create_map(countries, path=HTML_FILE):
+    """Writes the choropleth to an HTML file."""
+    # Plotly's own shapes first, then the extra outlines on top of them, so
+    # that Kosovo covers the part of Serbia plotly draws in its place.
+    extra = [c for c in countries if c[0] in EXTRA_CODES]
+    outlines = dict(type='FeatureCollection', features=[
+        dict(type='Feature', id=alpha_3,
+             geometry=dict(type='Polygon', coordinates=[outline]))
+        for alpha_3, _, outline in EXTRA_COUNTRIES.values()])
+    data = [choropleth([c for c in countries if c[0] not in EXTRA_CODES]),
+            choropleth(extra, geojson=outlines)]
+    seen = sum(s for _, _, s in countries)
 
     # The land underneath only shows through for the few codes plotly's ISO-3
     # map doesn't know, so it is drawn in the same grey as an unseen country.
     layout = dict(
-        title=f'Peer Countries ({sum(z)} seen)',
+        title=f'Peer Countries ({seen} seen)',
         geo=dict(
             showframe=False,
             showcoastlines=False,

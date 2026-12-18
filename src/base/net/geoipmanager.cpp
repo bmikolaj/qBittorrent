@@ -394,6 +394,7 @@ QString GeoIPManager::CountryName(const QString &countryISOCode)
         {u"VU"_s, tr("Vanuatu")},
         {u"WF"_s, tr("Wallis and Futuna")},
         {u"WS"_s, tr("Samoa")},
+        {u"XK"_s, tr("Kosovo")},
         {u"YE"_s, tr("Yemen")},
         {u"YT"_s, tr("Mayotte")},
         {u"ZA"_s, tr("South Africa")},
