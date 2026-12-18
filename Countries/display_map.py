@@ -26,20 +26,34 @@ ABSENT_COLOR = color('lightgrey')
 BORDER_COLOR = 'rgb(0, 0, 0)'
 
 # Codes the GeoIP database uses that are not in ISO 3166-1, so pycountry lacks
-# them, mapped to (user-assigned alpha-3 code, name, outline). Plotly's map has
-# no shape for these either (it draws Kosovo as part of Serbia), so each gets
-# its outline drawn on top. Outline: Natural Earth 1:110m admin-0 countries
-# (public domain), [lon, lat] rounded to 3 decimals.
+# them, mapped to (user-assigned alpha-3 code, name).
 EXTRA_COUNTRIES = {
-    'XK': ('XKX', 'Kosovo', [
+    'XK': ('XKX', 'Kosovo'),
+}
+
+# Countries drawn from these outlines, on top of plotly's map, instead of from
+# plotly's own shapes, by alpha-3 code: a list of polygons, each a clockwise
+# ring of [lon, lat] rounded to 3 decimals.
+OUTLINES = {
+    # Plotly's map has no Kosovo: it draws it as part of Serbia. From Natural
+    # Earth 1:110m admin-0 countries (public domain).
+    'XKX': [[
         [20.59, 41.855], [20.523, 42.218], [20.284, 42.32], [20.071, 42.589],
         [20.258, 42.813], [20.497, 42.885], [20.635, 43.217], [20.814, 43.272],
         [20.957, 43.131], [21.143, 43.069], [21.274, 42.91], [21.439, 42.863],
         [21.633, 42.677], [21.775, 42.683], [21.663, 42.439], [21.543, 42.32],
         [21.577, 42.245], [21.353, 42.207], [20.762, 42.052], [20.717, 41.847],
-        [20.59, 41.855]]),
+        [20.59, 41.855]]],
+    # Plotly's map has two shapes with this code, but colors only the first
+    # (Gaza) and leaves the West Bank grey. Both copied from plotly's map.
+    'PSE': [[
+        [34.269, 31.221], [34.219, 31.323], [34.492, 31.595],
+        [34.269, 31.221]], [
+        [35.476, 31.493], [35.233, 31.376], [34.935, 31.345], [35.012, 31.662],
+        [35.222, 31.8], [34.986, 31.968], [34.991, 32.21], [35.09, 32.475],
+        [35.232, 32.543], [35.555, 32.389], [35.522, 31.715],
+        [35.476, 31.493]]],
 }
-EXTRA_CODES = {alpha_3 for alpha_3, _, _ in EXTRA_COUNTRIES.values()}
 
 
 def load_countries(path=CSV_FILE):
@@ -60,7 +74,7 @@ def load_countries(path=CSV_FILE):
                 continue
 
             if code in EXTRA_COUNTRIES:
-                alpha_3, name, _ = EXTRA_COUNTRIES[code]
+                alpha_3, name = EXTRA_COUNTRIES[code]
             else:
                 country = pycountry.countries.get(alpha_2=code)
                 if country is None:
@@ -79,7 +93,7 @@ def load_countries(path=CSV_FILE):
     # Every country is plotted, not just the ones seen, so that the unseen ones
     # get a hover label and a 0 of their own.
     every = ([(c.alpha_3, c.name) for c in pycountry.countries]
-             + [(alpha_3, name) for alpha_3, name, _ in EXTRA_COUNTRIES.values()])
+             + list(EXTRA_COUNTRIES.values()))
 
     total = len(every)
     print(f'{len(found)} of {total} countries seen '
@@ -118,15 +132,16 @@ def choropleth(countries, **kwargs):
 
 def create_map(countries, path=HTML_FILE):
     """Writes the choropleth to an HTML file."""
-    # Plotly's own shapes first, then the extra outlines on top of them, so
-    # that Kosovo covers the part of Serbia plotly draws in its place.
-    extra = [c for c in countries if c[0] in EXTRA_CODES]
+    # Plotly's own shapes first, then the outlines on top of them, so that
+    # Kosovo covers the part of Serbia plotly draws in its place.
     outlines = dict(type='FeatureCollection', features=[
         dict(type='Feature', id=alpha_3,
-             geometry=dict(type='Polygon', coordinates=[outline]))
-        for alpha_3, _, outline in EXTRA_COUNTRIES.values()])
-    data = [choropleth([c for c in countries if c[0] not in EXTRA_CODES]),
-            choropleth(extra, geojson=outlines)]
+             geometry=dict(type='MultiPolygon',
+                           coordinates=[[ring] for ring in polygons]))
+        for alpha_3, polygons in OUTLINES.items()])
+    data = [choropleth([c for c in countries if c[0] not in OUTLINES]),
+            choropleth([c for c in countries if c[0] in OUTLINES],
+                       geojson=outlines)]
     seen = sum(s for _, _, s in countries)
 
     # The land underneath only shows through for the few codes plotly's ISO-3
