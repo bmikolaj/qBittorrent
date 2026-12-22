@@ -1,20 +1,33 @@
-"""World map: the peer countries recorded in countries.csv, present or not.
+"""World maps of the peer countries qBittorrent recorded.
 
-Reads the CSV written by qBittorrent's peer-country logging and draws a
-two-color choropleth: red (1) for a country seen at least once, grey (0) for
-the rest. Every country is plotted, so hovering works either way.
+Reads the two CSVs written by qBittorrent's peer-country logging and draws one
+page with two maps:
+
+1. countries.csv: a two-color choropleth, red (1) for a country seen at least
+   once, grey (0) for the rest.
+2. country_peer_counts.csv: the number of peers downloaded from in each
+   country, on a log scale. Each IP-country pair counts once ever: the file
+   also lists the hashed IPs counted, which this script ignores.
+
+Every country is plotted on both maps, so hovering works either way.
 """
 import csv
 from datetime import datetime
+import math
 import os
 
-import plotly.graph_objects as go
 import plotly.io as pio
+from plotly.subplots import make_subplots
 import pycountry
 import webcolors
 
 CSV_FILE = 'countries.csv'
+COUNTS_FILE = 'country_peer_counts.csv'
 HTML_FILE = 'countries-world-map.html'
+
+# The hashes field of a country with many peers is longer than the csv
+# module's default limit of 128 KiB. (sys.maxsize overflows it on Windows.)
+csv.field_size_limit(2**31 - 1)
 
 def color(x):
     # https://www.quackit.com/css/css_color_codes.cfm
@@ -24,6 +37,13 @@ def color(x):
 PRESENT_COLOR = color('red')
 ABSENT_COLOR = color('lightgrey')
 BORDER_COLOR = 'rgb(0, 0, 0)'
+
+# Single-hue sequential ramp for the counts map, light to dark: plotly's Reds
+# without its two lightest steps, which are too close to the grey of a country
+# with no peers.
+COUNT_RAMP = ['rgb(252,187,161)', 'rgb(252,146,114)', 'rgb(251,106,74)',
+              'rgb(239,59,44)', 'rgb(203,24,29)', 'rgb(165,15,21)',
+              'rgb(103,0,13)']
 
 # Codes the GeoIP database uses that are not in ISO 3166-1, so pycountry lacks
 # them, mapped to (user-assigned alpha-3 code, name).
@@ -55,17 +75,24 @@ OUTLINES = {
         [35.476, 31.493]]],
 }
 
+OUTLINES_GEOJSON = dict(type='FeatureCollection', features=[
+    dict(type='Feature', id=alpha_3,
+         geometry=dict(type='MultiPolygon',
+                       coordinates=[[ring] for ring in polygons]))
+    for alpha_3, polygons in OUTLINES.items()])
 
-def load_countries(path=CSV_FILE):
-    """Returns [(alpha_3, name, seen)] for every country, CSV ones marked seen."""
-    if not os.path.isfile(path):
-        raise SystemExit(f'{path} not found. Run qBittorrent with country '
-                         f'recording enabled first.')
 
+def every_country():
+    """Returns [(alpha_3, name)] for every country that is plotted."""
+    return ([(c.alpha_3, c.name) for c in pycountry.countries]
+            + list(EXTRA_COUNTRIES.values()))
+
+
+def read_csv(path):
+    """Yields (alpha_3, name, row) for each recognized row of a country CSV."""
     modified = datetime.fromtimestamp(os.path.getmtime(path))
     print(f'{path} last modified {modified:%Y-%m-%d %H:%M:%S}')
 
-    found = {}
     unknown = []
     with open(path, newline='', encoding='utf-8') as f:
         for row in csv.DictReader(f):
@@ -85,33 +112,91 @@ def load_countries(path=CSV_FILE):
             # The CSV name is what qBittorrent displayed; prefer it in hovers,
             # unless qBittorrent had no name for the code either.
             csv_name = (row.get('name') or '').strip()
-            found[alpha_3] = csv_name if csv_name not in ('', 'N/A') else name
+            yield alpha_3, (csv_name if csv_name not in ('', 'N/A') else name), row
 
     if unknown:
-        print(f'Skipped unrecognized code(s): {", ".join(sorted(set(unknown)))}')
+        print(f'Skipped unrecognized code(s) in {path}: '
+              f'{", ".join(sorted(set(unknown)))}')
 
-    # Every country is plotted, not just the ones seen, so that the unseen ones
-    # get a hover label and a 0 of their own.
-    every = ([(c.alpha_3, c.name) for c in pycountry.countries]
-             + list(EXTRA_COUNTRIES.values()))
 
+def load_countries(path=CSV_FILE):
+    """Returns [(alpha_3, name, seen)] for every country, CSV ones marked seen."""
+    if not os.path.isfile(path):
+        raise SystemExit(f'{path} not found. Run qBittorrent with country '
+                         f'recording enabled first.')
+
+    found = {alpha_3: name for alpha_3, name, _ in read_csv(path)}
+
+    every = every_country()
     total = len(every)
     print(f'{len(found)} of {total} countries seen '
           f'({100 * len(found) / total:.2f}%).')
 
-    countries = [(alpha_3, found.get(alpha_3, name), alpha_3 in found)
-                 for alpha_3, name in every]
-    return sorted(countries)
+    return sorted((alpha_3, found.get(alpha_3, name), int(alpha_3 in found))
+                  for alpha_3, name in every)
 
 
-def choropleth(countries, **kwargs):
-    """Returns one choropleth trace for [(alpha_3, name, seen)]."""
-    codes, names, seen = map(list, zip(*countries))
-    return dict(
-        type='choropleth',
-        locations=codes,
-        z=[int(s) for s in seen],
-        text=names,
+def load_counts(path=COUNTS_FILE):
+    """Returns [(alpha_3, name, count)] for every country, 0 if not in the CSV."""
+    found = {}
+    if os.path.isfile(path):
+        for alpha_3, name, row in read_csv(path):
+            try:
+                count = int((row.get('count') or '').strip())
+            except ValueError:
+                continue
+            if count > 0:
+                found[alpha_3] = (name, count)
+    else:
+        print(f'{path} not found: the peer count map will be empty until '
+              f'qBittorrent has recorded some peers.')
+
+    total = sum(count for _, count in found.values())
+    print(f'{total} peers counted in {len(found)} countries.')
+    top = sorted(found.values(), key=lambda nc: -nc[1])[:10]
+    for name, count in top:
+        print(f'  {count:>8}  {name}')
+
+    return sorted((alpha_3, *found.get(alpha_3, (name, 0)))
+                  for alpha_3, name in every_country())
+
+
+def traces(countries, geo, **style):
+    """Returns (plotly-shape traces, outline traces) for [(alpha_3, name, z)].
+
+    The outline traces must be drawn after the others, so that Kosovo covers
+    the part of Serbia plotly draws in its place.
+    """
+    groups = ([c for c in countries if c[0] not in OUTLINES],
+              [c for c in countries if c[0] in OUTLINES])
+    result = ([], [])
+    for i, group in enumerate(groups):
+        if not group:
+            continue
+        codes, names, z = map(list, zip(*group))
+        result[i].append(dict(
+            type='choropleth',
+            geo=geo,
+            locations=codes,
+            z=z,
+            text=names,
+            marker=dict(line=dict(color=BORDER_COLOR, width=1)),
+            **(dict(geojson=OUTLINES_GEOJSON) if i else {}),
+            **style,
+        ))
+    return result
+
+
+def flat(fill):
+    """Style that draws every country in one fill, whatever its z."""
+    return dict(colorscale=[[0.0, fill], [1.0, fill]], autocolorscale=False,
+                showscale=False)
+
+
+def seen_traces(countries, geo):
+    """Traces for the seen / not seen map of [(alpha_3, name, seen)]."""
+    return traces(
+        countries, geo,
         hovertemplate='%{text}<br>%{z}<extra></extra>',
         # Repeating the color at the midpoint makes plotly draw two flat
         # classes instead of a 0-to-1 gradient.
@@ -121,53 +206,99 @@ def choropleth(countries, **kwargs):
         zmax=1,
         autocolorscale=False,
         showscale=False,
-        marker=dict(
-            line=dict(
-                color=BORDER_COLOR,
-                width=1
-            )),
-        **kwargs,
     )
 
 
-def create_map(countries, path=HTML_FILE):
-    """Writes the choropleth to an HTML file."""
-    # Plotly's own shapes first, then the outlines on top of them, so that
-    # Kosovo covers the part of Serbia plotly draws in its place.
-    outlines = dict(type='FeatureCollection', features=[
-        dict(type='Feature', id=alpha_3,
-             geometry=dict(type='MultiPolygon',
-                           coordinates=[[ring] for ring in polygons]))
-        for alpha_3, polygons in OUTLINES.items()])
-    data = [choropleth([c for c in countries if c[0] not in OUTLINES]),
-            choropleth([c for c in countries if c[0] in OUTLINES],
-                       geojson=outlines)]
-    seen = sum(s for _, _, s in countries)
+def count_traces(countries, geo):
+    """Traces for the peer count map of [(alpha_3, name, count)].
+
+    Counts are colored by log10 through the shared 'coloraxis', since a few
+    countries have far more peers than the rest; countries with no peers are
+    drawn grey by traces of their own, as log10(0) has no color.
+    """
+    absent = [c for c in countries if c[2] == 0]
+    present = [(a, n, math.log10(c), c) for a, n, c in countries if c > 0]
+
+    zero_base, zero_outlines = traces(
+        absent, geo, hovertemplate='%{text}<br>0 peers<extra></extra>',
+        **flat(ABSENT_COLOR))
+
+    # customdata carries the real count for the hover, z only its log.
+    base, outlines = [], []
+    for group, out in (([p for p in present if p[0] not in OUTLINES], base),
+                       ([p for p in present if p[0] in OUTLINES], outlines)):
+        if not group:
+            continue
+        b, o = traces([p[:3] for p in group], geo, coloraxis='coloraxis',
+                      customdata=[p[3] for p in group],
+                      hovertemplate='%{text}<br>%{customdata:,} peers'
+                                    '<extra></extra>')
+        out.extend(b + o)
+
+    return zero_base + base, zero_outlines + outlines
+
+
+def count_coloraxis(countries, colorbar_y, colorbar_len):
+    """The shared log-scale color axis for the peer count map."""
+    largest = max((c for _, _, c in countries), default=1)
+    decades = max(1, math.ceil(math.log10(max(largest, 1))))
+    tickvals = list(range(decades + 1))
+    return dict(
+        colorscale=[[i / (len(COUNT_RAMP) - 1), c]
+                    for i, c in enumerate(COUNT_RAMP)],
+        cmin=0,
+        cmax=max(math.log10(largest), 1) if largest > 0 else 1,
+        colorbar=dict(
+            title='Peers',
+            tickvals=tickvals,
+            ticktext=[f'{10 ** v:,}' for v in tickvals],
+            y=colorbar_y,
+            len=colorbar_len,
+        ),
+    )
+
+
+def create_map(seen, counts, path=HTML_FILE):
+    """Writes both choropleths, one above the other, to an HTML file."""
+    seen_total = sum(s for _, _, s in seen)
+    peers_total = sum(c for _, _, c in counts)
+    fig = make_subplots(
+        rows=2, cols=1,
+        specs=[[{'type': 'geo'}], [{'type': 'geo'}]],
+        vertical_spacing=0.06,
+        subplot_titles=(f'Peer Countries ({seen_total} seen)',
+                        f'Peers per Country ({peers_total:,} peers)'))
+
+    # Plotly's own shapes first, then the outlines on top of them.
+    seen_base, seen_outlines = seen_traces(seen, 'geo')
+    count_base, count_outlines = count_traces(counts, 'geo2')
+    for trace in seen_base + count_base + seen_outlines + count_outlines:
+        fig.add_trace(trace)
 
     # The land underneath only shows through for the few codes plotly's ISO-3
     # map doesn't know, so it is drawn in the same grey as an unseen country.
-    layout = dict(
-        title=f'Peer Countries ({seen} seen)',
-        geo=dict(
-            showframe=False,
-            showcoastlines=False,
-            showland=True,
-            landcolor=ABSENT_COLOR,
-            showcountries=True,
-            countrycolor=BORDER_COLOR,
-            lonaxis=dict(range=[-180, 180]),
-            lataxis=dict(range=[-60, 85]),
-            projection=dict(
-                type='mercator',
-                rotation=dict(lon=0)
-            )
-        )
+    fig.update_geos(
+        showframe=False,
+        showcoastlines=False,
+        showland=True,
+        landcolor=ABSENT_COLOR,
+        showcountries=True,
+        countrycolor=BORDER_COLOR,
+        lonaxis=dict(range=[-180, 180]),
+        lataxis=dict(range=[-60, 85]),
+        projection=dict(type='mercator', rotation=dict(lon=0)),
     )
 
-    fig = go.Figure(data=data, layout=layout)
+    # Put the color bar beside the second map only.
+    y0, y1 = fig.layout.geo2.domain.y
+    fig.update_layout(
+        height=1400,
+        coloraxis=count_coloraxis(counts, (y0 + y1) / 2, (y1 - y0) * 0.9),
+    )
+
     pio.write_html(fig, file=path, auto_open=True)
     print(f'Wrote {path}')
 
 
 if __name__ == '__main__':
-    create_map(load_countries())
+    create_map(load_countries(), load_counts())

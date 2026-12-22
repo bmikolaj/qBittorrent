@@ -28,6 +28,8 @@
 
 #pragma once
 
+#include <utility>
+
 #include <QHash>
 #include <QSet>
 #include <QTreeView>
@@ -101,6 +103,8 @@ private:
     // Begin bmikolaj edit
     void loadSeenCountries();
     void saveSeenCountries();
+    void loadCountryPeerCounts();
+    void saveCountryPeerCounts();
     // End bmikolaj edit
 
     void wheelEvent(QWheelEvent *event) override;
@@ -117,5 +121,10 @@ private:
     // Begin bmikolaj edit
     QSet<QString> m_seenCountries;  // ISO country codes, persisted to CSV on destruction
     bool m_seenCountriesDirty = false;
+    QHash<QString, qint64> m_countryPeerCounts;  // ISO country code -> peers counted, persisted to CSV on destruction
+    QSet<std::pair<QHostAddress, QString>> m_countedPeers;  // (IP, country code) pairs already checked in this session
+    QSet<std::pair<QString, QString>> m_countedPeerHashes;  // (hashed IP, country code) pairs counted in any session
+    QByteArray m_peerHashKey;  // secret key for hashing peer IPs
+    bool m_countryPeerCountsDirty = false;
     // End bmikolaj edit
 };

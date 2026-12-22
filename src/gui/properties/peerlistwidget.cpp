@@ -65,7 +65,14 @@
 #include "propertieswidget.h"
 
 // Begin bmikolaj edit
+#include <array>
+
+#include <QCryptographicHash>
+#include <QMessageAuthenticationCode>
+#include <QRandomGenerator>
+
 #include "base/path.h"
+#include "base/settingsstorage.h"
 #include "base/utils/bytearray.h"
 #include "base/utils/io.h"
 // End bmikolaj edit
@@ -103,6 +110,86 @@ namespace
     Path seenCountriesFilePath()
     {
         return Path(u"E:/dev/git/qBittorrent/Countries/countries.csv"_s);
+    }
+
+    Path countryPeerCountsFilePath()
+    {
+        return Path(u"E:/dev/git/qBittorrent/Countries/country_peer_counts.csv"_s);
+    }
+
+    // Holds a hash of every peer IP ever counted, so it grows much larger than countries.csv.
+    const qint64 COUNTRY_PEER_COUNTS_FILE_MAX_SIZE = 64 * 1024 * 1024;
+
+    const QString PEER_HASH_KEY_SETTING = u"bmikolaj/PeerIPHashKey"_s;
+    const int PEER_HASH_KEY_WORDS = 8;  // 32-bit words, so a 256-bit key
+    const int PEER_HASH_SIZE = 16;  // bytes of the HMAC kept, written as 32 hex digits
+
+    // Returns the secret key for hashing peer IPs, creating it on first use. It is kept in
+    // qBittorrent's settings, not next to the CSV, so the hashes cannot be reversed by hashing
+    // every possible IP address without it.
+    QByteArray loadOrCreatePeerHashKey()
+    {
+        const QByteArray stored = QByteArray::fromHex(
+                SettingsStorage::instance()->loadValue<QString>(PEER_HASH_KEY_SETTING).toLatin1());
+        if (stored.size() == (PEER_HASH_KEY_WORDS * static_cast<int>(sizeof(quint32))))
+            return stored;
+
+        std::array<quint32, PEER_HASH_KEY_WORDS> words {};
+        QRandomGenerator::system()->fillRange(words.data(), words.size());
+        const QByteArray key {reinterpret_cast<const char *>(words.data()), static_cast<qsizetype>(sizeof(words))};
+        SettingsStorage::instance()->storeValue(PEER_HASH_KEY_SETTING, QString::fromLatin1(key.toHex()));
+        return key;
+    }
+
+    // One-way keyed hash of an IP: the same IP always gives the same hash, so it can be
+    // compared with stored hashes, but the IP cannot be recovered from it.
+    QString hashPeerIP(const QByteArray &key, const QHostAddress &ip)
+    {
+        const QByteArray mac = QMessageAuthenticationCode::hash(ip.toString().toUtf8(), key, QCryptographicHash::Sha256);
+        return QString::fromLatin1(mac.first(PEER_HASH_SIZE).toHex());
+    }
+
+    // Splits one CSV line into its fields, honoring quoted fields with doubled quotes inside.
+    QStringList parseCSVLine(const QByteArrayView line)
+    {
+        QStringList fields;
+        QByteArray field;
+        bool inQuotes = false;
+        for (qsizetype i = 0; i < line.size(); ++i)
+        {
+            const char c = line[i];
+            if (inQuotes)
+            {
+                if (c != '"')
+                {
+                    field.append(c);
+                }
+                else if (((i + 1) < line.size()) && (line[i + 1] == '"'))
+                {
+                    field.append('"');
+                    ++i;
+                }
+                else
+                {
+                    inQuotes = false;
+                }
+            }
+            else if (c == '"')
+            {
+                inQuotes = true;
+            }
+            else if (c == ',')
+            {
+                fields.append(QString::fromUtf8(field));
+                field.clear();
+            }
+            else
+            {
+                field.append(c);
+            }
+        }
+        fields.append(QString::fromUtf8(field));
+        return fields;
     }
 
     // Wraps a CSV field in quotes so that separators inside it are preserved.
@@ -221,6 +308,7 @@ PeerListWidget::PeerListWidget(PropertiesWidget *parent)
 
     // Begin bmikolaj edit
     loadSeenCountries();
+    loadCountryPeerCounts();
     // End bmikolaj edit
 }
 
@@ -230,6 +318,7 @@ PeerListWidget::~PeerListWidget()
 
     // Begin bmikolaj edit
     saveSeenCountries();
+    saveCountryPeerCounts();
     // End bmikolaj edit
 }
 
@@ -288,6 +377,87 @@ void PeerListWidget::saveSeenCountries()
     }
 
     m_seenCountriesDirty = false;
+}
+
+// Reads the per-country peer counts recorded by previous runs, so that this session's
+// counts are added to them instead of replacing them.
+void PeerListWidget::loadCountryPeerCounts()
+{
+    m_peerHashKey = loadOrCreatePeerHashKey();
+
+    const Path filePath = countryPeerCountsFilePath();
+    const auto readResult = Utils::IO::readFile(filePath, COUNTRY_PEER_COUNTS_FILE_MAX_SIZE, QIODevice::Text);
+    if (!readResult)
+    {
+        if (readResult.error().status != Utils::IO::ReadError::NotExist)
+        {
+            LogMsg(tr("Failed to load country peer counts file. File: \"%1\". Error: \"%2\"")
+                    .arg(filePath.toString(), readResult.error().message), Log::WARNING);
+        }
+        return;
+    }
+
+    const QList<QByteArrayView> lines = Utils::ByteArray::splitToViews(readResult.value(), "\n");
+    for (const QByteArrayView line : lines)
+    {
+        // Lines are `code,"name",count,hashes`, where hashes is a space-separated list of
+        // hashed peer IPs. Lines written before hashes were added have no 4th field.
+        const QStringList fields = parseCSVLine(line);
+        if (fields.size() < 3)
+            continue;
+
+        const QString code = fields[0].trimmed();
+        if (code.isEmpty() || (code == u"code"))  // also skips the header line
+            continue;
+
+        bool ok = false;
+        const qint64 count = fields[2].trimmed().toLongLong(&ok);
+        if (ok && (count > 0))
+            m_countryPeerCounts[code] += count;
+
+        if (fields.size() >= 4)
+        {
+            const QStringList hashes = fields[3].split(u' ', Qt::SkipEmptyParts);
+            for (const QString &hash : hashes)
+                m_countedPeerHashes.insert({hash, code});
+        }
+    }
+}
+
+// Writes all counts at once. Called on destruction only, like `saveSeenCountries()`.
+void PeerListWidget::saveCountryPeerCounts()
+{
+    if (!m_countryPeerCountsDirty)
+        return;
+
+    QHash<QString, QStringList> hashesByCountry;
+    for (const auto &[hash, code] : asConst(m_countedPeerHashes))
+        hashesByCountry[code].append(hash);
+
+    QStringList codes = m_countryPeerCounts.keys();
+    std::sort(codes.begin(), codes.end());
+
+    QString data = u"code,name,count,hashes\n"_s;
+    for (const QString &code : asConst(codes))
+    {
+        QStringList hashes = hashesByCountry.value(code);
+        std::sort(hashes.begin(), hashes.end());  // keeps the file stable between saves
+
+        data += code + u',' + quoteCSVField(Net::GeoIPManager::CountryName(code))
+                + u',' + QString::number(m_countryPeerCounts.value(code))
+                + u',' + hashes.join(u' ') + u'\n';
+    }
+
+    const Path filePath = countryPeerCountsFilePath();
+    const nonstd::expected<void, QString> result = Utils::IO::saveToFile(filePath, data.toUtf8());
+    if (!result)
+    {
+        LogMsg(tr("Failed to save country peer counts file. File: \"%1\". Error: \"%2\"")
+                .arg(filePath.toString(), result.error()), Log::WARNING);
+        return;
+    }
+
+    m_countryPeerCountsDirty = false;
 }
 // End bmikolaj edit
 
@@ -655,15 +825,35 @@ void PeerListWidget::updatePeer(const int row, const BitTorrent::Torrent *torren
         }
 
         // Begin bmikolaj edit
-        // Record the resolved country. Keep a running set in memory;
-        // it is flushed to disk once, on destruction.
+        // Record the resolved country, and count the peer once per (IP, country) pair
+        // in this session. Both are kept in memory and flushed to disk once, on destruction.
         if (peer.totalDownload() > 0)
         {
             const QString countryCode = peer.country();
-            if (!countryCode.isEmpty() && !m_seenCountries.contains(countryCode))
+            if (!countryCode.isEmpty())
             {
-                m_seenCountries.insert(countryCode);
-                m_seenCountriesDirty = true;
+                if (!m_seenCountries.contains(countryCode))
+                {
+                    m_seenCountries.insert(countryCode);
+                    m_seenCountriesDirty = true;
+                }
+
+                // `m_countedPeers` is a cache of pairs already checked in this session, so each IP
+                // is hashed only once per session, not on every refresh.
+                const std::pair<QHostAddress, QString> ipCountry {peer.address().ip, countryCode};
+                if (!m_countedPeers.contains(ipCountry))
+                {
+                    m_countedPeers.insert(ipCountry);
+
+                    // Hashed pairs include those counted in previous sessions.
+                    const std::pair<QString, QString> hashCountry {hashPeerIP(m_peerHashKey, ipCountry.first), countryCode};
+                    if (!m_countedPeerHashes.contains(hashCountry))
+                    {
+                        m_countedPeerHashes.insert(hashCountry);
+                        ++m_countryPeerCounts[countryCode];
+                        m_countryPeerCountsDirty = true;
+                    }
+                }
             }
         }
         // End bmikolaj edit
