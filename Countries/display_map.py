@@ -1,13 +1,14 @@
 """World maps of the peer countries qBittorrent recorded.
 
-Reads the two CSVs written by qBittorrent's peer-country logging and draws one
-page with two maps:
+Reads the two CSVs written by qBittorrent's peer-country logging and draws a
+map of each, in a page of its own:
 
-1. countries.csv: a two-color choropleth, red (1) for a country seen at least
-   once, grey (0) for the rest.
-2. country_peer_counts.csv: the number of peers downloaded from in each
-   country, on a log scale. Each IP-country pair counts once ever: the file
-   also lists the hashed IPs counted, which this script ignores.
+1. countries.csv -> countries-world-map.html: a two-color choropleth, red (1)
+   for a country seen at least once, grey (0) for the rest.
+2. country_peer_counts.csv -> country-peer-counts-map.html: the number of
+   peers downloaded from in each country, on a log scale. Each IP-country pair
+   counts once ever: the file also lists the hashed IPs counted, which this
+   script ignores.
 
 Every country is plotted on both maps, so hovering works either way.
 """
@@ -16,14 +17,15 @@ from datetime import datetime
 import math
 import os
 
+import plotly.graph_objects as go
 import plotly.io as pio
-from plotly.subplots import make_subplots
 import pycountry
 import webcolors
 
 CSV_FILE = 'countries.csv'
 COUNTS_FILE = 'country_peer_counts.csv'
-HTML_FILE = 'countries-world-map.html'
+SEEN_HTML_FILE = 'countries-world-map.html'
+COUNTS_HTML_FILE = 'country-peer-counts-map.html'
 
 # The hashes field of a country with many peers is longer than the csv
 # module's default limit of 128 KiB. (sys.maxsize overflows it on Windows.)
@@ -238,7 +240,7 @@ def count_traces(countries, geo):
     return zero_base + base, zero_outlines + outlines
 
 
-def count_coloraxis(countries, colorbar_y, colorbar_len):
+def count_coloraxis(countries):
     """The shared log-scale color axis for the peer count map."""
     largest = max((c for _, _, c in countries), default=1)
     decades = max(1, math.ceil(math.log10(max(largest, 1))))
@@ -252,28 +254,14 @@ def count_coloraxis(countries, colorbar_y, colorbar_len):
             title='Peers',
             tickvals=tickvals,
             ticktext=[f'{10 ** v:,}' for v in tickvals],
-            y=colorbar_y,
-            len=colorbar_len,
         ),
     )
 
 
-def create_map(seen, counts, path=HTML_FILE):
-    """Writes both choropleths, one above the other, to an HTML file."""
-    seen_total = sum(s for _, _, s in seen)
-    peers_total = sum(c for _, _, c in counts)
-    fig = make_subplots(
-        rows=2, cols=1,
-        specs=[[{'type': 'geo'}], [{'type': 'geo'}]],
-        vertical_spacing=0.06,
-        subplot_titles=(f'Peer Countries ({seen_total} seen)',
-                        f'Peers per Country ({peers_total:,} peers)'))
-
+def write_map(base, outlines, title, path, **layout):
+    """Writes one choropleth to an HTML file and opens it."""
     # Plotly's own shapes first, then the outlines on top of them.
-    seen_base, seen_outlines = seen_traces(seen, 'geo')
-    count_base, count_outlines = count_traces(counts, 'geo2')
-    for trace in seen_base + count_base + seen_outlines + count_outlines:
-        fig.add_trace(trace)
+    fig = go.Figure(data=base + outlines)
 
     # The land underneath only shows through for the few codes plotly's ISO-3
     # map doesn't know, so it is drawn in the same grey as an unseen country.
@@ -289,16 +277,28 @@ def create_map(seen, counts, path=HTML_FILE):
         projection=dict(type='mercator', rotation=dict(lon=0)),
     )
 
-    # Put the color bar beside the second map only.
-    y0, y1 = fig.layout.geo2.domain.y
-    fig.update_layout(
-        height=1400,
-        coloraxis=count_coloraxis(counts, (y0 + y1) / 2, (y1 - y0) * 0.9),
-    )
+    # No fixed height, so that the map fills the browser window.
+    fig.update_layout(title=dict(text=title, x=0.5), **layout)
 
     pio.write_html(fig, file=path, auto_open=True)
     print(f'Wrote {path}')
 
 
+def create_seen_map(seen, path=SEEN_HTML_FILE):
+    """Writes the seen / not seen choropleth to an HTML file."""
+    seen_total = sum(s for _, _, s in seen)
+    write_map(*seen_traces(seen, 'geo'),
+              f'Peer Countries ({seen_total} seen)', path)
+
+
+def create_count_map(counts, path=COUNTS_HTML_FILE):
+    """Writes the peer count choropleth to an HTML file."""
+    peers_total = sum(c for _, _, c in counts)
+    write_map(*count_traces(counts, 'geo'),
+              f'Peers per Country ({peers_total:,} peers)', path,
+              coloraxis=count_coloraxis(counts))
+
+
 if __name__ == '__main__':
-    create_map(load_countries(), load_counts())
+    create_seen_map(load_countries())
+    create_count_map(load_counts())
